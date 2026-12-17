@@ -69,6 +69,36 @@ TOOLS = {
             {"query": TEXT},
             ("query",),
         ),
+        tool(
+            "reschedule_session",
+            "Move a future scheduled session. Use the exact ID from list_sessions "
+            "and confirm the new date, time and UTC offset with the caller before calling. "
+            "Current policy requires 12 hours' notice and allows three moves per student per month. "
+            "If refused, explain the reason and ask for another time where appropriate.",
+            {
+                "session_id": {**TEXT, "description": "Exact session ID from list_sessions."},
+                "new_datetime": {**TEXT, "format": "date-time", "description": "New start with a UTC offset."},
+            },
+            ("session_id", "new_datetime"),
+        ),
+        tool(
+            "escalate_to_coach",
+            "Record a follow-up task for the student's assigned coach. Use when the caller "
+            "wants coach intervention. The tool records a task without delivering a message.",
+            {
+                "student_id": STUDENT_ID,
+                "reason": {**TEXT, "description": "Short label describing why the coach needs to follow up."},
+                "summary": {**TEXT, "description": "Concise, factual summary of the issue and requested follow-up."},
+            },
+            ("student_id", "reason", "summary"),
+        ),
+        tool(
+            "log_feedback",
+            "Record the caller's feedback or complaint about the programme for this student. "
+            "Use the caller's wording. The tool records feedback without delivering a message.",
+            {"student_id": STUDENT_ID, "text": TEXT},
+            ("student_id", "text"),
+        ),
     ]
 }
 

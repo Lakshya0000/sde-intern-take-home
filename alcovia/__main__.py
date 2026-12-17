@@ -63,6 +63,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
         try:
+            if path == "/reset":
+                self.server.service.reset()
+                self.send_json(200, {"ok": True, "data": {}})
+                return
             prefix, separator, name = path.rpartition("/")
             if not separator or prefix != "/tools" or name not in TOOLS:
                 raise ToolError("not_found", "Unknown endpoint or tool.")
@@ -70,6 +74,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "data": data})
         except ToolError as error:
             self.send_tool_error(error)
+        except OSError:
+            self.log_error("Unable to access the action log.")
+            self.send_json(500, {
+                "ok": False,
+                "error": {"code": "invalid_request", "message": "The action log is temporarily unavailable."},
+            })
 
 
 def main():
@@ -78,7 +88,7 @@ def main():
     parser.add_argument("--port", default=8000, type=int)
     options = parser.parse_args()
     with ThreadingHTTPServer((options.host, options.port), Handler) as server:
-        server.service = Service(ROOT / "data")
+        server.service = Service(ROOT / "data", ROOT / "actions_log.jsonl")
         print(f"Alcovia tools listening on http://{options.host}:{server.server_port}", flush=True)
         try:
             server.serve_forever()

@@ -1,10 +1,14 @@
 """Authorization and query logic for the assistant tools."""
 
+from dataclasses import dataclass
 from datetime import date, datetime
 import json
 import re
+from threading import Lock
+from uuid import uuid4
 
 from . import faqs
+from .actions import ActionLog, MONTHLY_LIMIT, new_start, validate_reschedule
 from .contract import TOOLS, ToolError, validate_call
 
 
@@ -61,27 +65,67 @@ def roadmap_view(roadmap):
     }
 
 
+@dataclass(frozen=True)
+class Caller:
+    caller_id: str
+    role: str
+    students: frozenset
+
+
 class Service:
-    def __init__(self, directory):
+    def __init__(self, directory, log_path):
+        self.lock = Lock()
+        self.journal = ActionLog(log_path)
         meta = read_json(directory, "meta")
         self.now = instant(meta["now"])
-        self.timezone = self.now.tzinfo
         self.students = {row["student_id"]: row for row in read_json(directory, "students")}
         self.parents = {row["parent_id"]: row for row in read_json(directory, "parents")}
         self.coaches = {row["coach_id"]: row for row in read_json(directory, "coaches")}
         self.roadmaps = {row["student_id"]: row for row in read_json(directory, "roadmaps")}
-        self.sessions = {}
+        self.seed_sessions = {}
         for row in read_json(directory, "sessions"):
             session_id = row["session_id"]
-            if session_id in self.sessions and self.sessions[session_id] != row:
+            if session_id in self.seed_sessions and self.seed_sessions[session_id] != row:
                 raise ValueError(f"Conflicting seed rows for session {session_id}")
-            self.sessions[session_id] = row
+            self.seed_sessions[session_id] = row
         self.progress = [
-            {**select(row, "log_id", "text"), "student_id": row["student_id"].upper(),
-             "date": progress_date(row["date"]).isoformat()}
+            {
+                **select(row, "log_id", "text"),
+                "student_id": row["student_id"].upper(),
+                "date": progress_date(row["date"]).isoformat(),
+            }
             for row in read_json(directory, "progress_logs")
         ]
         self.faqs = faqs.current_faqs(read_json(directory, "faqs"), self.now.date().isoformat())
+        self.sessions = self.seed_sessions.copy()
+        self.moves = {}
+        for event in self.journal.read():
+            self.apply(event)
+
+    def reset(self):
+        with self.lock:
+            self.journal.clear()
+            self.sessions = self.seed_sessions.copy()
+            self.moves.clear()
+
+    def apply(self, event):
+        if event["tool"] == "reschedule_session":
+            session_id = event["session_id"]
+            self.sessions[session_id] = {**self.sessions[session_id], "start": event["new_datetime"]}
+            month = instant(event["timestamp"]).astimezone(self.now.tzinfo).date().replace(day=1)
+            key = event["student_id"], month
+            self.moves[key] = self.moves.get(key, 0) + 1
+
+    def record(self, caller, tool, fields):
+        event = {
+            "tool": tool,
+            "timestamp": self.now.isoformat(),
+            "caller_id": caller.caller_id,
+            "role": caller.role,
+            **fields,
+        }
+        self.journal.append(event)
+        self.apply(event)
 
     def allowed_students(self, caller_id, role):
         directory = {"teen": self.students, "parent": self.parents, "coach": self.coaches}[role]
@@ -106,18 +150,19 @@ class Service:
         if name not in TOOLS:
             raise ToolError("not_found", "Unknown tool.")
         caller_id, role, args = validate_call(name, payload)
-        allowed = self.allowed_students(caller_id, role)
+        caller = Caller(caller_id, role, frozenset(self.allowed_students(caller_id, role)))
         if "student_id" in args:
-            self.require_student(allowed, args["student_id"])
-        return getattr(self, name)(allowed, role, args)
+            self.require_student(caller.students, args["student_id"])
+        with self.lock:
+            return getattr(self, name)(caller, args)
 
-    def list_students(self, allowed, role, args):
+    def list_students(self, caller, args):
         def normalized(text):
             return " ".join(text.casefold().split())
 
         name = normalized(args.get("name", ""))
         students = []
-        for student_id in sorted(allowed):
+        for student_id in sorted(caller.students):
             student = self.students[student_id]
             if name in normalized(student["name"]):
                 students.append({
@@ -126,13 +171,13 @@ class Service:
                 })
         return {"students": students}
 
-    def get_roadmap(self, allowed, role, args):
+    def get_roadmap(self, caller, args):
         roadmap = self.roadmaps.get(args["student_id"])
         if roadmap is None:
             raise ToolError("not_found", "There is no roadmap on record for this student.")
         return roadmap_view(roadmap)
 
-    def list_sessions(self, allowed, role, args):
+    def list_sessions(self, caller, args):
         status = args.get("status")
         sessions = []
         for row in self.sessions.values():
@@ -147,7 +192,7 @@ class Service:
         sessions.sort(key=lambda item: item[:2])
         return {"sessions": [session_view(row) for _, _, row in sessions]}
 
-    def get_progress(self, allowed, role, args):
+    def get_progress(self, caller, args):
         lower, upper = date_bound(args.get("from")), date_bound(args.get("to"))
         if lower and upper and lower > upper:
             raise ToolError("invalid_request", "The from date must be on or before the to date.")
@@ -159,8 +204,49 @@ class Service:
         ]
         return {"entries": sorted(entries, key=lambda row: (row["date"], row["log_id"]))}
 
-    def search_faqs(self, allowed, role, args):
-        matches = faqs.search(self.faqs, role, args["query"])
+    def search_faqs(self, caller, args):
+        matches = faqs.search(self.faqs, caller.role, args["query"])
         if not matches:
             raise ToolError("not_found", "No visible FAQ answers that question.")
         return {"results": [select(row, "faq_id", "question", "answer", "updated_at") for row in matches]}
+
+    def reschedule_session(self, caller, args):
+        session_id = args["session_id"]
+        session = self.sessions.get(session_id)
+        if session is None:
+            raise ToolError("not_found", "No session has that ID.")
+        student_id = session["student_id"]
+        student = self.require_student(caller.students, student_id)
+        if student["status"] != "active":
+            raise ToolError("invalid_request", "The student's programme must be active to move a session.")
+
+        start = new_start(args["new_datetime"], instant)
+        validate_reschedule(session, start, self.sessions.values(), self.now, instant)
+        if self.moves.get((student_id, self.now.date().replace(day=1)), 0) >= MONTHLY_LIMIT:
+            raise ToolError("invalid_request", "This student has used the three reschedules allowed this month.")
+        self.record(caller, "reschedule_session", {
+            "session_id": session_id,
+            "student_id": student_id,
+            "old_datetime": session["start"],
+            "new_datetime": start.isoformat(),
+        })
+        return {"session": session_view(self.sessions[session_id])}
+
+    def escalate_to_coach(self, caller, args):
+        student_id = args["student_id"]
+        coach_id = self.students[student_id]["coach_id"]
+        if coach_id not in self.coaches or student_id not in self.coaches[coach_id]["student_ids"]:
+            raise ToolError("not_found", "This student has no confirmed coach assignment.")
+        task = {
+            "task_id": f"T-{uuid4().hex}",
+            "student_id": student_id,
+            "coach_id": coach_id,
+            "reason": args["reason"].strip(),
+        }
+        self.record(caller, "escalate_to_coach", {**task, "summary": args["summary"].strip()})
+        return {"task": task}
+
+    def log_feedback(self, caller, args):
+        feedback = {"feedback_id": f"FB-{uuid4().hex}", "student_id": args["student_id"]}
+        self.record(caller, "log_feedback", {**feedback, "text": args["text"]})
+        return {"feedback": feedback}
